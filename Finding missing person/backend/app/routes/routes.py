@@ -1,4 +1,14 @@
+import sys, os
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../..")))
+from AI.face_pipeline import generate_embedding
+from pathlib import Path
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from AI.face_pipeline import generate_embedding
 import os
 import uuid
 from pathlib import Path
@@ -96,8 +106,6 @@ def upload_case_photo(case_id):
 
     if extension not in ALLOWED_EXTENSIONS:
         return error("Only JPG, JPEG, PNG and WEBP are allowed", 400)
-
-    try:
         # Verify that the case exists.
         with get_db_connection() as conn:
             with conn.cursor() as cur:
@@ -124,22 +132,39 @@ def upload_case_photo(case_id):
                         (case_id, storage_name),
                     )
                     row = cur.fetchone()
-                except Exception:
-                    storage_path.unlink(missing_ok=True)
-                    raise
-
-        return jsonify({
-            "message": "Photo uploaded",
-            "photo": {
-                "photo_id": row[0],
-                "case_id": row[1],
-                "uploaded_at": row[2].isoformat(),
-            },
-        }), 201
-
-    except Exception as exc:
-        print("upload_case_photo failed:", type(exc).__name__)
-        return error("Could not upload photo", 500)
+                    photo_id = row[0]
+                    ai_result = generate_embedding(query_image_path)
+                    if not ai_result["success"]:
+                        return error(ai_result["error"], 400)
+                    query_embedding = ai_result["embedding"]
+                    embedding_text = "[" + ",".join(
+                        str(float(value)) for value in embedding) + "]"
+                    cur.execute(
+                        """
+    INSERT INTO embeddings
+        (case_id, photo_id, model_name, model_version, embedding)
+    VALUES
+        (%s, %s, %s, %s, %s::vector)
+    """,
+        (
+            case_id,
+            photo_id,
+            ai_result["model_name"],
+            "Facenet512",
+            embedding_text
+                        )
+                    )
+                    return jsonify({
+                        "message": "Photo uploaded",
+                        "photo": {
+                    "photo_id": row[0],
+                    "case_id": row[1],
+                    "uploaded_at": row[2].isoformat(),
+                    },
+                    }), 201
+                except Exception as exc:
+                    print("upload_case_photo failed:", type(exc).__name__)
+                return error("Could not upload photo", 500)
 
 
 # 3. POST /api/searches
@@ -151,19 +176,24 @@ def create_search():
 
     if query_photo_id is None:
         return error("query_photo_id is required", 400)
-
     try:
         query_photo_id = int(query_photo_id)
-
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT photo_id FROM photos WHERE photo_id = %s",
-                    (query_photo_id,),
+                    """
+                    SELECT storage_key
+                    FROM photos
+                    WHERE photo_id = %s
+                    """,
+                    (query_photo_id,)
                 )
-                if cur.fetchone() is None:
+                photo_row = cur.fetchone()
+
+                if photo_row is None:
                     return error("Query photo not found", 404)
 
+                query_image_path = UPLOAD_DIR / photo_row[0]
                 cur.execute(
                     """
                     INSERT INTO searches
@@ -174,56 +204,67 @@ def create_search():
                     (query_photo_id,),
                 )
                 search_row = cur.fetchone()
-
-                # Demo candidates only. Scores are invented test data.
                 cur.execute(
-                    """
-                    SELECT case_id, case_number, person_name
-                    FROM missing_cases
-                    WHERE case_status IN ('open', 'under_review')
-                    ORDER BY case_id
-                    LIMIT 3
-                    """
-                )
-                candidates = cur.fetchall()
+    """
+    SELECT
+        e.case_id,
+        mc.case_number,
+        mc.person_name,
+        e.embedding <=> %s::vector AS distance
+    FROM embeddings e
+    JOIN missing_cases mc
+        ON mc.case_id = e.case_id
+    WHERE mc.case_status IN ('open', 'under_review')
+    ORDER BY distance ASC
+    LIMIT 5
+    """,
+    (embedding_text,)
+)
 
-                results = []
-                for index, candidate in enumerate(candidates):
-                    demo_score = [0.91, 0.82, 0.76][index]
-
+            candidates = cur.fetchall()
+            results = []
+            for candidate in candidates:
+                case_id = candidate[0]
+                case_number = candidate[1]
+                person_name = candidate[2]
+                distance = float(candidate[3])
+                results.append({
+                    "case_id": case_id,
+                    "case_number": case_number,
+                    "person_name": person_name,
+                    "distance": distance,
+                    "decision": "pending",
+                    "note": "Potential candidate; human verification required"
+                })
+                for candidate in results:
                     cur.execute(
                         """
                         INSERT INTO match_reviews
-                            (search_id, candidate_case_id, similarity_score)
+                        (search_id, candidate_case_id, similarity_score)
                         VALUES (%s, %s, %s)
                         RETURNING review_id
                         """,
-                        (search_row[0], candidate[0], demo_score),
+                        (
+                            search_row[0],
+                            candidate["case_id"],
+                            candidate["distance"]
+                        )
                     )
-                    review_id = cur.fetchone()[0]
-
-                    results.append({
-                        "review_id": review_id,
-                        "case_id": candidate[0],
-                        "case_number": candidate[1],
-                        "person_name": candidate[2],
-                        "demo_score": demo_score,
-                        "decision": "pending",
-                        "note": "Mock candidate; not an AI match",
-                    })
-
-        return jsonify({
-            "search_id": search_row[0],
-            "search_status": search_row[1],
-            "matches": results,
-            "warning": "Demo results only. No face recognition was performed.",
-        }), 201
-
+                    candidate["review_id"] = cur.fetchone()[0]
+                    return jsonify({
+                        "search_id": search_row[0],
+                        "search_status": search_row[1],
+                        "matches": results,
+                        "warning": (
+                            "AI-generated potential candidates only. "
+                            "Human verification is required."
+                        )
+                        }), 201
     except (TypeError, ValueError):
         return error("query_photo_id must be an integer", 400)
     except Exception as exc:
         print("create_search failed:", type(exc).__name__)
-        return error("Could not create search", 500)
+    return error("Could not create search", 500)
 
 
 # 4. GET /api/searches/<search_id>/matches
@@ -268,42 +309,39 @@ def get_matches(search_id):
 def review_match(review_id):
     data = request.get_json(silent=True) or {}
     decision = data.get("decision")
-    notes = data.get("review_notes")
-
-    allowed_decisions = {"potential_match", "not_a_match", "verified_match"}
-    if decision not in allowed_decisions:
+    review_notes = data.get("review_notes", "")
+    if decision not in ("accepted", "rejected"):
         return error(
-            "decision must be potential_match, not_a_match, or verified_match",
-            400,
-        )
-
+            "Decision must be accepted or rejected",
+            400
+            )
     # Prototype only: production must obtain reviewer_id from
     # the authenticated session, never trust it from arbitrary client input.
     reviewer_id = data.get("reviewer_id")
     if reviewer_id is None:
         return error("reviewer_id is required for this prototype", 400)
-
     try:
         reviewer_id = int(reviewer_id)
-
         with get_db_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    """
-                    SELECT role FROM users
-                    WHERE user_id = %s AND is_active = TRUE
-                    """,
-                    (reviewer_id,),
+             """
+            UPDATE match_reviews
+                SET decision = %s,
+                reviewer_id = %s,
+                review_notes = %s
+                reviewed_at = NOW()
+                WHERE review_id = %s
+                RETURNING review_id,decision,reviewed_at
+                """,
+                (decision, reviewer_id, review_notes, review_id),
                 )
-                reviewer = cur.fetchone()
-
-                if reviewer is None:
-                    return error("Reviewer not found or inactive", 404)
-
-                if reviewer[0] not in {"police", "admin"}:
-                    return error("Only police/admin can review matches", 403)
-
-                cur.execute(
+                row = cur.fetchone()
+                if row is None:
+                    return error("Match review not found", 404)
+        if reviewer[0] not in {"police", "admin"}:
+            return error("Only police/admin can review matches", 403)
+        cur.execute(
                     """
                     UPDATE match_reviews
                     SET decision = %s,
@@ -314,35 +352,31 @@ def review_match(review_id):
                     RETURNING review_id, decision, reviewed_at
                     """,
                     (decision, reviewer_id, notes, review_id),
-                )
-                row = cur.fetchone()
-
-                if row is None:
+        )
+        row = cur.fetchone()
+        if row is None:
                     return error("Match review not found", 404)
-
-                cur.execute(
-                    """
-                    INSERT INTO audit_logs
-                        (user_id, action, entity_type, entity_id)
-                    VALUES (%s, %s, %s, %s)
-                    """,
-                    (
-                        reviewer_id,
-                        "review_match",
-                        "match_review",
-                        review_id,
-                    ),
-                )
-
+        cur.execute(
+            """
+            INSERT INTO audit_logs
+                (user_id, action, entity_type, entity_id)
+            VALUES (%s, %s, %s, %s)
+                        """,
+                        (
+                            reviewer_id,
+                            "review_match",
+                            "match_review",
+                            review_id,
+                        ),
+                    )
         return jsonify({
-            "message": "Review saved",
-            "review_id": row[0],
-            "decision": row[1],
-            "reviewed_at": row[2].isoformat(),
-        }), 200
-
+                "message": "Review saved",
+                "review_id": row[0],
+                "decision": row[1],
+                "reviewed_at": row[2].isoformat(),
+            }), 200
     except (TypeError, ValueError):
         return error("reviewer_id must be an integer", 400)
     except Exception as exc:
-        print("review_match failed:", type(exc).__name__)
-        return error("Could not save review", 500)
+            print("review_match failed:", type(exc).__name__)
+            return error("Could not save review", 500)
